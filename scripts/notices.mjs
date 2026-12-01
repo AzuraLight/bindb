@@ -1,16 +1,15 @@
-// 번들(out/extension.js, out/webview/grid.js)에 실제로 들어간 패키지의 라이선스 원문을
-// THIRD_PARTY_NOTICES.md로 모은다. 압축된 번들에서는 각 파일 머리의 저작권 표시가 사라지므로
-// MIT 등 라이선스가 요구하는 고지를 이 파일로 대신한다.
+// Collects the license texts of the packages that end up in the bundles into THIRD_PARTY_NOTICES.md.
+// Minified bundles lose the copyright header of each file, so this file provides the notices that
+// MIT and similar licenses require.
 import * as esbuild from 'esbuild';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 
 const entries = [
-  { entryPoints: ['src/extension.ts'], platform: 'node', external: ['vscode', 'pg-native'] },
-  { entryPoints: ['webview/grid/main.tsx'], platform: 'browser' },
+  { entryPoints: ['src/driver/process/main.ts', 'src/driver/factory.ts', 'src/connectivity/driverHost.ts'], platform: 'node', external: ['vscode', 'pg-native'] },
 ];
 
-/** node_modules/<name>/… 또는 node_modules/@scope/<name>/… 에서 패키지 폴더 */
+/** Package folder from node_modules/<name>/… or node_modules/@scope/<name>/… */
 function packageDir(input) {
   const m = /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(input);
   return m?.[1];
@@ -24,8 +23,6 @@ for (const opts of entries) {
     if (dir) dirs.add(dir);
   }
 }
-// sql.js의 wasm은 esbuild를 거치지 않고 복사된다(esbuild.mjs).
-dirs.add('node_modules/sql.js');
 
 const MIT_TEMPLATE = (holder) => `MIT License
 
@@ -49,13 +46,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.`;
 
-/** README의 `## License` 절. 다음 `## ` 제목 전까지 */
+/** The `## License` section of a README, up to the next `## ` heading. */
 function readmeLicense(dir) {
   const readme = readdirSync(dir).find((f) => /^readme(\.|$)/i.test(f));
   if (!readme) return undefined;
   const m = /^#+\s*licen[sc]e\s*$([\s\S]*?)(?=^#+\s|(?![\s\S]))/im.exec(readFileSync(path.join(dir, readme), 'utf8'));
   const text = m?.[1].trim();
-  // 배지만 있는 절은 쓸모가 없다.
+  // A section with only badges is useless.
   return text && /permission is hereby granted|copyright/i.test(text) ? text : undefined;
 }
 

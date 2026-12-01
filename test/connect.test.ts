@@ -7,23 +7,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { connectionConfig, ConfigError, type ConnectionConfig } from '../src/driver/config';
+import { connectionConfig, ConfigError } from '../src/driver/config';
 import { ConnectionFactory, ConnectionClosedError, type Connection } from '../src/driver/factory';
-
-const DB = 'bindb_test';
-
-function server(prefix: 'PG' | 'MYSQL') {
-  const at = process.env[`BINDB_TEST_${prefix}`];
-  const user = process.env[`BINDB_TEST_${prefix}_USER`];
-  if (!at || !user) return undefined;
-  const i = at.lastIndexOf(':');
-  return { host: at.slice(0, i), port: Number(at.slice(i + 1)), user, password: process.env[`BINDB_TEST_${prefix}_PASSWORD`] };
-}
+import { TEST_DB as DB, testServer as server, testServerConfig, type TestServer } from './helpers';
 
 // Passes the config (stored) and the password (from the keychain) separately
-function openServer(driver: 'postgres' | 'mysql', s: NonNullable<ReturnType<typeof server>>, over: { database?: string; password?: string; port?: number } = {}): Promise<Connection> {
-  const config: ConnectionConfig = connectionConfig().driver(driver).host(s.host).port(over.port ?? s.port).database(over.database ?? DB).user(s.user).build();
-  return ConnectionFactory.connect(config, { password: over.password ?? s.password });
+function openServer(driver: 'postgres' | 'mysql', s: TestServer, over: { database?: string; password?: string; port?: number } = {}): Promise<Connection> {
+  return ConnectionFactory.connect(testServerConfig(driver, s, over), { password: over.password ?? s.password });
 }
 
 describe('ConnectionConfigBuilder', () => {

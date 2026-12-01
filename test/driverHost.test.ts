@@ -7,6 +7,7 @@ import { CancellationTokenSource, ResponseError } from 'vscode-jsonrpc';
 import { DriverHost, DriverHostNotRunningError, DriverProcessExitedError, DriverRequestCancelledError, type DriverHostOptions } from '../src/connectivity/driverHost';
 import { PingRequest } from '../src/driver/process/protocol';
 import { CancelCount, Exit, SleepSync, Throw, Unserializable, Wait } from './fixtures/driverChildProtocol';
+import { alive, sleep, waitFor } from './helpers';
 
 const CHILD = join(import.meta.dirname, 'fixtures', 'driverChild.ts');
 const hosts: DriverHost[] = [];
@@ -15,13 +16,6 @@ const make = (o: Partial<DriverHostOptions> = {}) => {
   hosts.push(h);
   return h;
 };
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function waitFor(cond: () => boolean, ms: number) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) { if (cond()) return true; await sleep(25); }
-  return cond();
-}
 
 afterEach(async () => {
   for (const h of hosts.splice(0)) await h.kill();

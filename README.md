@@ -1,45 +1,75 @@
 # BindB — Database IDE
 
-Schema-aware SQL editing and a fast result grid for **PostgreSQL**, **MySQL / MariaDB**, **SQLite** and **H2**, right inside VS Code.
+A DataGrip-style database IDE for VS Code, for **PostgreSQL**, **MySQL** and **SQLite**.
 
-> **Preview.** BindB is early. Expect rough edges, and please [report issues](https://github.com/AzuraLight/bindb/issues).
+> **Being redesigned.** BindB is being rebuilt from scratch. The 0.1.0 preview features (explorer, result grid,
+> completion) are not in the current code yet; they will be rebuilt on the new architecture.
+> 0.1.0's H2 support is not part of the current plan. Nothing is published to a marketplace until 1.0.0.
 
-## Features
+## Architecture
 
-- **Database Explorer** — browse connections → schemas → tables and views → columns from the BindB activity bar. Click a table to open its data.
-- **Run the statement at the cursor** — press `Cmd+Enter` (macOS) / `Ctrl+Enter`, or click `▶ Run` above any statement. Select text to run exactly that.
-- **Fast result grid** — rows stream in page by page as you scroll, so large results open instantly. Copy cells with `Cmd/Ctrl+C`.
-- **Completion that knows your schema** — table names after `FROM` / `JOIN`, columns of the tables and aliases used in the statement, `schema.` and `alias.` lookups, and the column list of `INSERT INTO t (…)`.
-- **One connection per file** — a `-- @conn: <name>` comment at the top of a `.sql` file picks its connection. The status bar shows it; click to change.
-- **Read-only connections** — mark a connection read-only and statements that change data are refused.
+The extension is split into five layers. Calls go downward only, and `test/layers.test.ts` enforces it.
 
-## Getting started
+| Layer | Folder | Role | May call |
+|---|---|---|---|
+| ui | `src/ui` | Explorer tree, SQL editor integration, result grid | connectivity, language, security |
+| connectivity | `src/connectivity` | Data source runtime, driver process supervision, sessions, query execution, transactions, cursors, keep-alive, metadata | driver, security, language |
+| language | `src/language` | SQL dialects, statement splitting, completion | — |
+| security | `src/security` | Connection list and credentials | — |
+| driver | `src/driver` | JDBC-style connection config, factory and database drivers; the driver process | — |
 
-1. Open the **BindB** view in the activity bar and choose **Add Connection**.
-2. Pick the database type and fill in the details. Passwords are saved in your OS keychain.
-3. Click the terminal icon next to the connection to open a query console, write SQL, and press `Cmd/Ctrl+Enter`.
+### Driver process
 
-## H2
+Like DataGrip runs JDBC drivers in a separate JVM, BindB runs database drivers in a separate Node process,
+**one per data source**, started on first connect. A driver crash, leak or blocking call cannot take the
+extension host down, and a blocked synchronous query (SQLite) can be ended by killing that process.
 
-H2 has no Node.js driver, so BindB talks to H2's built-in PostgreSQL protocol server. Two modes:
+- The extension forks `src/driver/process/main.ts` with VS Code's own runtime (`ELECTRON_RUN_AS_NODE=1`).
+- The two sides talk [vscode-jsonrpc](https://www.npmjs.com/package/vscode-jsonrpc) over IPC with advanced
+  serialization, so `bigint`, `Date` and binary values arrive intact.
+- `DriverHost` (`src/connectivity/driverHost.ts`) handles start, requests with cancellation, clean stop with a
+  force-kill timeout, crash reporting, and the child exits by itself if the extension goes away.
 
-- **Running H2 server** — start H2 with `java -cp h2.jar org.h2.tools.Server -pg` (default port 5435) and connect to it.
-- **Database file** — pick a `.mv.db` file and BindB starts the server for you. This needs `java` on your `PATH` and the path to an `h2-*.jar` in the `bindb.h2.jarPath` setting. BindB does not ship H2 itself.
+### Drivers
 
-## Settings
-
-| Setting | Description |
+| Database | Library |
 |---|---|
-| `bindb.connections` | Connection definitions. Edited by **Add Connection**; passwords are not stored here. |
-| `bindb.h2.jarPath` | Path to `h2-*.jar`, used to open H2 database files. |
-| `bindb.grid.pageSize` | Rows fetched per page in the result grid (default 500). |
+| PostgreSQL | [pg](https://www.npmjs.com/package/pg) |
+| MySQL | [mysql2](https://www.npmjs.com/package/mysql2) |
+| SQLite | Node's built-in `node:sqlite` |
 
-## Known limitations
+Connection settings are built with `ConnectionConfigBuilder` and opened with `ConnectionFactory`. Secrets are
+passed separately and are never part of the stored config.
 
-- Result cells are read-only for now; editing data in the grid is planned.
-- SQLite databases are loaded into memory and written back after each change. Avoid editing the same file from another program while BindB has it open.
-- H2 results are fetched in full rather than page by page, and running H2 queries cannot be cancelled.
-- No SSH tunnels yet.
+## Requirements
+
+- VS Code 1.101 or later (`node:sqlite` needs the Node 22 runtime that ships with it).
+
+## Development
+
+```sh
+npm install
+npx tsc --noEmit -p .     # type check
+npm test                  # unit tests
+```
+
+### Tests against real databases
+
+Tests that need a PostgreSQL or MySQL server run only when these variables are set; otherwise they are skipped.
+SQLite tests always run on a temporary file. The database name is always `bindb_test`.
+
+| Variable | Example |
+|---|---|
+| `BINDB_TEST_PG` | `127.0.0.1:5432` |
+| `BINDB_TEST_PG_USER` / `BINDB_TEST_PG_PASSWORD` | user and (optional) password |
+| `BINDB_TEST_MYSQL` | `127.0.0.1:3306` |
+| `BINDB_TEST_MYSQL_USER` / `BINDB_TEST_MYSQL_PASSWORD` | user and (optional) password |
+
+```sh
+BINDB_TEST_PG=127.0.0.1:5432 BINDB_TEST_PG_USER=bindb_test \
+BINDB_TEST_MYSQL=127.0.0.1:3306 BINDB_TEST_MYSQL_USER=bindb_test BINDB_TEST_MYSQL_PASSWORD=… \
+node --import tsx --test test/*.test.ts
+```
 
 ## Privacy
 
@@ -48,14 +78,3 @@ BindB connects only to the databases you configure. It sends no telemetry.
 ## License
 
 [MIT](LICENSE). Bundled open-source components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Development
-
-```sh
-npm install
-npm run build      # or: npm run watch
-npm test
-npm run package    # regenerates notices and builds the .vsix
-```
-
-Press `F5` in VS Code to launch an Extension Development Host.

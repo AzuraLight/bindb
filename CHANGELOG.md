@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+BindB is being redesigned from scratch. The 0.1.0 features below are not in the current code yet.
+
+### Changed
+
+- **Five-layer architecture**: ui, connectivity, language, security and driver. Calls go downward only,
+  checked by a test.
+- **Drivers run in a separate process**, one per data source, like DataGrip's separate JVM for JDBC drivers.
+  The extension talks to it with vscode-jsonrpc over IPC.
+- **JDBC-style connections**: a connection config builder and a connection factory, with drivers for
+  PostgreSQL (`pg`), MySQL (`mysql2`) and SQLite (built-in `node:sqlite`). Secrets are kept out of the config.
+- **Minimum VS Code is now 1.101** (Node 22 runtime, needed for `node:sqlite`).
+
+### Removed
+
+- The explorer, the result grid and completion from 0.1.0. They will be rebuilt on the new architecture.
+- H2 support from 0.1.0.
+
 ## 0.1.0
 
 First preview release.

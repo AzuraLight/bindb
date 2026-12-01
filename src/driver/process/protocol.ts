@@ -6,6 +6,7 @@
  * @packageDocumentation
  */
 import { NotificationType, RequestType } from 'vscode-jsonrpc';
+import type { ConnectionConfig, DriverSecrets } from '../config';
 
 /** Sent once by the child after it starts listening. The parent treats the start as complete only on this. */
 export const ReadyNotification = new NotificationType<{ pid: number }>('bindb/ready');
@@ -15,6 +16,24 @@ export const ShutdownNotification = new NotificationType<void>('bindb/shutdown')
 
 /** Checks that the child is alive and that values survive serialization. */
 export const PingRequest = new RequestType<{ echo?: unknown }, { pid: number; echo?: unknown }, void>('bindb/ping');
+
+/**
+ * Opens a database connection inside the driver process.
+ *
+ * On failure the response error carries the driver's error code (for example `28P01` or `ER_ACCESS_DENIED_ERROR`)
+ * in `data.code` when the driver reports one.
+ */
+export const OpenConnectionRequest = new RequestType<
+  { config: ConnectionConfig; secrets: DriverSecrets },
+  { connectionId: string; serverVersion: string },
+  void
+>('bindb/connection/open');
+
+/** Closes a connection opened by {@link OpenConnectionRequest}. Closing an unknown or already closed id is a no-op. */
+export const CloseConnectionRequest = new RequestType<{ connectionId: string }, null, void>('bindb/connection/close');
+
+/** Error code used in response errors raised by driver handlers. */
+export const DRIVER_ERROR_CODE = 1;
 
 /** Command-line argument prefix that passes the parent pid to the child. */
 export const PARENT_PID_ARG = '--bindb-parent-pid=';
