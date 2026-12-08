@@ -43,7 +43,7 @@ passed separately and are never part of the stored config.
 
 ## Requirements
 
-- VS Code 1.101 or later (`node:sqlite` needs the Node 22 runtime that ships with it).
+- VS Code 1.103 or later (BindB uses `node:sqlite` APIs added in Node 22.16; VS Code 1.103 ships Node 22.17).
 
 ## Development
 

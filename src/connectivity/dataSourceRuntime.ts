@@ -1,6 +1,18 @@
-import { ResponseError } from 'vscode-jsonrpc/node';
+import { ResponseError, type CancellationToken } from 'vscode-jsonrpc/node';
 import type { ConnectionConfig, DriverSecrets } from '../driver/config';
-import { CloseConnectionRequest, OpenConnectionRequest } from '../driver/process/protocol';
+import {
+  CANCELLED_ERROR_CODE,
+  CloseConnectionRequest,
+  CloseResultRequest,
+  ExecuteRequest,
+  FetchRequest,
+  INVALID_ARGUMENT_ERROR_CODE,
+  OpenConnectionRequest,
+  UNKNOWN_CONNECTION_ERROR_CODE,
+  UNKNOWN_RESULT_ERROR_CODE,
+  type ExecuteResponse,
+} from '../driver/process/protocol';
+import type { RowsChunk } from '../driver/types';
 import { DriverHost, DriverProcessExitedError, type DriverExitInfo, type DriverHostOptions } from './driverHost';
 
 /** Connection state of a data source. */
@@ -29,6 +41,36 @@ export class DataSourceError extends Error {
 /** Rejects operations that need a connected data source. */
 export class DataSourceNotConnectedError extends Error {
   constructor(state: DataSourceState) { super(`data source is not connected (${state})`); }
+}
+
+/** Rejects a statement on a connection id that is not open in this data source. */
+export class UnknownConnectionError extends Error {
+  constructor(connectionId: string) { super(`connection is not open: ${connectionId}`); }
+}
+
+/** Rejects a fetch of a result id that is not open (never existed, ended, closed or replaced). */
+export class UnknownResultError extends Error {}
+
+/** Rejects an invalid argument (blank SQL, a negative or non-integer fetch size). */
+export class InvalidQueryArgumentError extends Error {}
+
+/** Rejects an execute that was cancelled after its statement ran; the result it opened was closed. */
+export class QueryCancelledError extends Error {}
+
+/**
+ * Normalizes an error of a query request by its response error code. A database error becomes a
+ * {@link DataSourceError} with the driver's code; anything else (the driver process ending, a cancellation before
+ * sending) passes through as is.
+ *
+ * @param connectionId - Connection id of the request, for {@link UnknownConnectionError}.
+ */
+function toQueryError(e: unknown, connectionId = ''): unknown {
+  if (!(e instanceof ResponseError)) return e;
+  if (e.code === UNKNOWN_CONNECTION_ERROR_CODE) return new UnknownConnectionError(connectionId);
+  if (e.code === UNKNOWN_RESULT_ERROR_CODE) return new UnknownResultError(e.message);
+  if (e.code === INVALID_ARGUMENT_ERROR_CODE) return new InvalidQueryArgumentError(e.message);
+  if (e.code === CANCELLED_ERROR_CODE) return new QueryCancelledError(e.message);
+  return toDataSourceError(e);
 }
 
 /** Options for {@link DataSourceRuntime}. */
@@ -219,6 +261,64 @@ export class DataSourceRuntime {
     } catch (e) {
       throw toDataSourceError(e);
     }
+  }
+
+  /**
+   * Sends a query request while connected. A reply that arrives after a disconnect or failure is dropped
+   * (the ids it carries belong to a process that is gone) and the call fails with {@link DataSourceNotConnectedError};
+   * the driver process ending while waiting fails with {@link DriverProcessExitedError}.
+   */
+  private async queryRequest<R>(send: () => Promise<R>, connectionId?: string): Promise<R> {
+    if (this._state !== 'connected') throw new DataSourceNotConnectedError(this._state);
+    const generation = this.generation;
+    const stale = () => generation !== this.generation;
+    let r: R;
+    try {
+      r = await send();
+    } catch (e) {
+      if (e instanceof DriverProcessExitedError) throw e;
+      throw stale() ? new DataSourceNotConnectedError(this._state) : toQueryError(e, connectionId);
+    }
+    if (stale()) throw new DataSourceNotConnectedError(this._state);
+    return r;
+  }
+
+  /**
+   * Runs one statement on a connection and returns its first chunk. A result still open on the connection is
+   * closed first. `resultId` is set when the result stays open for {@link DataSourceRuntime.fetch}.
+   *
+   * @param fetchSize - Rows per chunk; omitted or `0` means the default (200).
+   * @param token - Cancelling it after the statement ran closes the result it opened.
+   * @throws {@link DataSourceNotConnectedError} If the data source is not connected, or stops being connected.
+   * @throws {@link UnknownConnectionError} If the connection id is not open in this data source.
+   * @throws {@link InvalidQueryArgumentError} If the SQL is blank or the fetch size is invalid.
+   * @throws {@link QueryCancelledError} If the token was cancelled after the statement ran.
+   * @throws {@link DataSourceError} If the database rejects the statement (with the driver's code).
+   */
+  async execute(connectionId: string, sql: string, params?: unknown[], fetchSize?: number, token?: CancellationToken): Promise<ExecuteResponse> {
+    return this.queryRequest(() => this.host.request(ExecuteRequest, { connectionId, sql, params, fetchSize }, token), connectionId);
+  }
+
+  /**
+   * Reads the next chunk of an open result. When the result ends or fails, its id stops working.
+   *
+   * @throws {@link DataSourceNotConnectedError} If the data source is not connected, or stops being connected.
+   * @throws {@link UnknownResultError} If the result id is not open.
+   * @throws {@link InvalidQueryArgumentError} If the fetch size is invalid; the result stays open.
+   * @throws {@link DataSourceError} If reading fails (with the driver's code); the result is closed.
+   */
+  async fetch(resultId: string, fetchSize?: number, token?: CancellationToken): Promise<RowsChunk> {
+    return this.queryRequest(() => this.host.request(FetchRequest, { resultId, fetchSize }, token));
+  }
+
+  /**
+   * Closes an open result. Closing an unknown or already closed id does nothing.
+   *
+   * @throws {@link DataSourceNotConnectedError} If the data source is not connected.
+   * @throws {@link DataSourceError} If the driver fails to close it.
+   */
+  async closeResult(resultId: string): Promise<void> {
+    await this.queryRequest(() => this.host.request(CloseResultRequest, { resultId }));
   }
 
   /**

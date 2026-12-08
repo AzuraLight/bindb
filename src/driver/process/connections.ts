@@ -21,9 +21,10 @@ export function toResponseError(e: unknown): ResponseError<{ code?: string }> {
  * process (before a reconnect) can never match a connection of a new one.
  *
  * @param conn - Connection to the parent.
+ * @param onClosed - Called with the id of a connection that is being closed, after it stops being open.
  * @returns The open connections, keyed by id (for handlers registered later, such as query execution).
  */
-export function registerConnectionHandlers(conn: MessageConnection): Map<string, Connection> {
+export function registerConnectionHandlers(conn: MessageConnection, onClosed?: (connectionId: string) => void): Map<string, Connection> {
   const open = new Map<string, Connection>();
 
   conn.onRequest(OpenConnectionRequest, async ({ config, secrets }) => {
@@ -41,6 +42,7 @@ export function registerConnectionHandlers(conn: MessageConnection): Map<string,
     const c = open.get(connectionId);
     if (!c) return null;
     open.delete(connectionId);
+    onClosed?.(connectionId);
     try {
       await c.close();
     } catch (e) {
