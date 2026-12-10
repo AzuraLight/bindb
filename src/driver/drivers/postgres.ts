@@ -1,7 +1,7 @@
 import pg from 'pg';
 import Cursor from 'pg-cursor';
 import type { ServerConfig } from '../config';
-import type { Connector, RowsChunk } from '../types';
+import type { Connector, RowsChunk, TransactionState } from '../types';
 import { readOrClose, wrapConnection } from './connection';
 
 // Dates and times keep the server's text: a JavaScript Date drops microseconds and reads a timestamp without a time
@@ -32,6 +32,9 @@ const USER_TYPES_SQL = `
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)`;
 
 type Chunk = { rows: unknown[][]; result: pg.QueryResult };
+
+/** Transaction states keyed by `getTransactionStatus()` (`null` is the state before the first query). */
+const STATES: Record<string, TransactionState> = { I: 'none', T: 'open', E: 'failed' };
 
 /** Reads up to `n` rows with the callback form of `read`, the only form that also gives the field list. */
 const read = (cursor: Cursor<unknown[]>, n: number): Promise<Chunk> =>
@@ -72,12 +75,27 @@ export const postgresConnector: Connector<ServerConfig & { driver: 'postgres' }>
       () => client.end(),
     );
 
+    /**
+     * Reads up to `n` rows. On an error, waits for the server's ReadyForQuery before rethrowing: the read fails
+     * before it arrives, and only then does the transaction status change to failed. pg sends an empty query only
+     * after that ReadyForQuery (pg-cursor's 'end' event does not come after an error); it fails at once on a lost
+     * connection, which is then marked lost (measured).
+     */
+    const readOrSettle = async (c: Cursor<unknown[]>, n: number): Promise<Chunk> => {
+      try {
+        return await read(c, n);
+      } catch (e) {
+        await client.query('').catch(() => { lost = true; });
+        throw e;
+      }
+    };
+
     let cursor: Cursor<unknown[]> | undefined;
     /** Reads the next chunk of the open cursor; forgets it when it ends or fails (pg-cursor has closed it then). */
     const next = async (n: number): Promise<RowsChunk> => {
       const c = cursor!;
       try {
-        const { rows } = await read(c, n);
+        const { rows } = await readOrSettle(c, n);
         const done = rows.length < n;
         if (done) {
           cursor = undefined;
@@ -101,9 +119,9 @@ export const postgresConnector: Connector<ServerConfig & { driver: 'postgres' }>
         async execute(sql, params, fetchSize) {
           const c = client.query(new Cursor<unknown[]>(sql, params, { rowMode: 'array' }));
           // A failed read leaves the cursor finished on both sides (measured), so there is nothing to close.
-          const { rows, result } = await read(c, fetchSize);
+          const { rows, result } = await readOrSettle(c, fetchSize);
           if (result.fields.length === 0) {
-            return { kind: 'update', affectedRows: result.rowCount, reconnected: false };
+            return { kind: 'update', affectedRows: result.rowCount };
           }
           const done = rows.length < fetchSize;
           if (!done) cursor = c;
@@ -112,7 +130,6 @@ export const postgresConnector: Connector<ServerConfig & { driver: 'postgres' }>
             columns: result.fields.map((f) => ({ name: f.name, type: typeNames[f.dataTypeID] ?? null })),
             rows,
             done,
-            reconnected: false,
           };
         },
         fetch: next,
@@ -122,6 +139,16 @@ export const postgresConnector: Connector<ServerConfig & { driver: 'postgres' }>
           // Closing a cursor on a lost connection never completes (measured); there is nothing left to close.
           if (c && !lost) await close(c);
         },
+        // A lost connection keeps reporting its last status (measured); its transaction is gone.
+        transaction: () => (lost ? 'none' : STATES[client.getTransactionStatus() ?? 'I']),
+        async begin() { await client.query('BEGIN'); },
+        async commit() {
+          // In a failed transaction the server answers COMMIT with a ROLLBACK command tag (measured).
+          const r = await client.query('COMMIT');
+          return { rolledBack: r.command === 'ROLLBACK' };
+        },
+        async rollback() { await client.query('ROLLBACK'); },
+        isLost: () => lost,
       },
     );
   },

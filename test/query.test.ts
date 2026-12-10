@@ -59,7 +59,7 @@ function statements(d: Dialect) {
       assert.deepEqual(str(r.rows), [['1'], ['2']]);
       assert.equal(r.done, false);
       assert.equal(c.hasOpenResult, true);
-      assert.deepEqual(await c.fetch(2), { rows: [], done: true });
+      assert.deepEqual(await c.fetch(2), { rows: [], done: true, transaction: 'none', transactionLost: false });
       assert.equal(c.hasOpenResult, false);
     });
 
@@ -77,9 +77,9 @@ function statements(d: Dialect) {
 
     it('A5: INSERT, UPDATE and DELETE report the changed row count', async () => {
       await c.query('DELETE FROM q_t');
-      assert.deepEqual(await c.execute("INSERT INTO q_t VALUES (1, 'a'), (2, 'b'), (3, 'c')"), { kind: 'update', affectedRows: 3, reconnected: false });
-      assert.deepEqual(await c.execute("UPDATE q_t SET v = 'z' WHERE id <= 2"), { kind: 'update', affectedRows: 2, reconnected: false });
-      assert.deepEqual(await c.execute('DELETE FROM q_t WHERE id = 3'), { kind: 'update', affectedRows: 1, reconnected: false });
+      assert.deepEqual(await c.execute("INSERT INTO q_t VALUES (1, 'a'), (2, 'b'), (3, 'c')"), { kind: 'update', affectedRows: 3, reconnected: false, transaction: 'none', transactionLost: false });
+      assert.deepEqual(await c.execute("UPDATE q_t SET v = 'z' WHERE id <= 2"), { kind: 'update', affectedRows: 2, reconnected: false, transaction: 'none', transactionLost: false });
+      assert.deepEqual(await c.execute('DELETE FROM q_t WHERE id = 3'), { kind: 'update', affectedRows: 1, reconnected: false, transaction: 'none', transactionLost: false });
     });
 
     it('A6: DDL reports pg null, MySQL 0, SQLite the last DML count', async () => {
@@ -88,7 +88,7 @@ function statements(d: Dialect) {
       const r = await c.execute('CREATE TABLE q_ddl (x INT)');
       await c.query('DROP TABLE q_ddl');
       const expected = { postgres: null, mysql: 0, sqlite: 2 }[d.name];
-      assert.deepEqual(r, { kind: 'update', affectedRows: expected, reconnected: false });
+      assert.deepEqual(r, { kind: 'update', affectedRows: expected, reconnected: false, transaction: 'none', transactionLost: false });
     });
 
     if (d.name !== 'mysql') {
@@ -143,7 +143,7 @@ function statements(d: Dialect) {
     it('A10b: a comment-only statement goes to the driver', async () => {
       const p = c.execute('-- only a comment');
       if (d.name === 'sqlite') await assert.rejects(p, /statement has been finalized/);
-      else assert.deepEqual(await p, { kind: 'update', affectedRows: d.name === 'postgres' ? null : 0, reconnected: false });
+      else assert.deepEqual(await p, { kind: 'update', affectedRows: d.name === 'postgres' ? null : 0, reconnected: false, transaction: 'none', transactionLost: false });
     });
 
     it('A11: an SQL error keeps the driver code, opens no result and the connection stays usable', async () => {
@@ -337,7 +337,7 @@ describe('sqlite C6, C9b', () => {
       await c.query('CREATE TABLE q_c6 (id INT)');
       await c.query('INSERT INTO q_c6 VALUES (1), (2), (3)');
       await c.execute('SELECT id FROM q_c6', [], 1);
-      assert.deepEqual(await c.execute('UPDATE q_c6 SET id = id + 10'), { kind: 'update', affectedRows: 3, reconnected: false });
+      assert.deepEqual(await c.execute('UPDATE q_c6 SET id = id + 10'), { kind: 'update', affectedRows: 3, reconnected: false, transaction: 'none', transactionLost: false });
       await assert.rejects(c.fetch(), NoOpenResultError);
       await c.query('DROP TABLE q_c6');
     } finally {

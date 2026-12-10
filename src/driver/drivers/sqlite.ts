@@ -61,7 +61,7 @@ export const sqliteConnector: Connector<FileConfig> = {
           const args = params as SQLInputValue[];
           if (columns.length === 0) {
             const r = stmt.run(...args);
-            return { kind: 'update', affectedRows: Number(r.changes), reconnected: false };
+            return { kind: 'update', affectedRows: Number(r.changes) };
           }
           stmt.setReturnArrays(true);
           stmt.setReadBigInts(true);
@@ -70,7 +70,6 @@ export const sqliteConnector: Connector<FileConfig> = {
             kind: 'rows',
             columns: columns.map((c) => ({ name: c.name, type: c.type })),
             ...take(fetchSize),
-            reconnected: false,
           };
         },
         async fetch(fetchSize) {
@@ -81,6 +80,14 @@ export const sqliteConnector: Connector<FileConfig> = {
           iter = undefined;
           it?.return?.();
         },
+        transaction: () => (db.isTransaction ? 'open' : 'none'),
+        async begin() { db.exec('BEGIN'); },
+        async commit() {
+          db.exec('COMMIT');
+          return { rolledBack: false };
+        },
+        async rollback() { db.exec('ROLLBACK'); },
+        isLost: () => false,
       },
     );
   },

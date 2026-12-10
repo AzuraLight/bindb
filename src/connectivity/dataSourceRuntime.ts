@@ -1,18 +1,23 @@
 import { ResponseError, type CancellationToken } from 'vscode-jsonrpc/node';
 import type { ConnectionConfig, DriverSecrets } from '../driver/config';
 import {
+  AUTO_COMMIT_MODE_ERROR_CODE,
   CANCELLED_ERROR_CODE,
   CloseConnectionRequest,
   CloseResultRequest,
+  CommitRequest,
   ExecuteRequest,
   FetchRequest,
   INVALID_ARGUMENT_ERROR_CODE,
   OpenConnectionRequest,
+  RollbackRequest,
+  SetAutoCommitRequest,
   UNKNOWN_CONNECTION_ERROR_CODE,
   UNKNOWN_RESULT_ERROR_CODE,
   type ExecuteResponse,
+  type QueryErrorData,
 } from '../driver/process/protocol';
-import type { RowsChunk } from '../driver/types';
+import type { ErrorTransactionInfo, RowsChunk, TransactionInfo, TransactionResult } from '../driver/types';
 import { DriverHost, DriverProcessExitedError, type DriverExitInfo, type DriverHostOptions } from './driverHost';
 
 /** Connection state of a data source. */
@@ -33,6 +38,8 @@ export class DataSourceError extends Error {
     readonly code?: string,
     /** Exit info when the failure was the driver process ending. */
     readonly exit?: DriverExitInfo,
+    /** Transaction state after a failed statement, fetch or transaction call, when the call reached the driver. */
+    readonly transaction?: ErrorTransactionInfo,
   ) {
     super(message);
   }
@@ -54,8 +61,22 @@ export class UnknownResultError extends Error {}
 /** Rejects an invalid argument (blank SQL, a negative or non-integer fetch size). */
 export class InvalidQueryArgumentError extends Error {}
 
-/** Rejects an execute that was cancelled after its statement ran; the result it opened was closed. */
-export class QueryCancelledError extends Error {}
+/**
+ * Rejects an execute that was cancelled: either while it waited behind earlier calls (nothing was sent), or after
+ * its statement ran (the result it opened was closed).
+ */
+export class QueryCancelledError extends Error {
+  constructor(
+    message: string,
+    /** Transaction state after the statement, when it ran before the cancellation; unset when nothing was sent. */
+    readonly transaction?: ErrorTransactionInfo,
+  ) {
+    super(message);
+  }
+}
+
+/** Rejects a commit or rollback in auto-commit mode. */
+export class AutoCommitModeError extends Error {}
 
 /**
  * Normalizes an error of a query request by its response error code. A database error becomes a
@@ -69,7 +90,8 @@ function toQueryError(e: unknown, connectionId = ''): unknown {
   if (e.code === UNKNOWN_CONNECTION_ERROR_CODE) return new UnknownConnectionError(connectionId);
   if (e.code === UNKNOWN_RESULT_ERROR_CODE) return new UnknownResultError(e.message);
   if (e.code === INVALID_ARGUMENT_ERROR_CODE) return new InvalidQueryArgumentError(e.message);
-  if (e.code === CANCELLED_ERROR_CODE) return new QueryCancelledError(e.message);
+  if (e.code === CANCELLED_ERROR_CODE) return new QueryCancelledError(e.message, transactionOf(e));
+  if (e.code === AUTO_COMMIT_MODE_ERROR_CODE) return new AutoCommitModeError(e.message);
   return toDataSourceError(e);
 }
 
@@ -85,13 +107,24 @@ export type DataSourceRuntimeOptions = {
   host: DriverHostOptions;
 };
 
+/** Transaction state carried by a response error, when the call reached the driver. */
+function transactionOf(e: ResponseError<unknown>): ErrorTransactionInfo | undefined {
+  const data = e.data as QueryErrorData | undefined;
+  return data?.transaction === undefined ? undefined : {
+    transaction: data.transaction,
+    transactionLost: data.transactionLost === true,
+    connectionLost: data.connectionLost === true,
+  };
+}
+
 /** Normalizes anything thrown while connecting or opening into a {@link DataSourceError}. */
 function toDataSourceError(e: unknown): DataSourceError {
   if (e instanceof DataSourceError) return e;
   if (e instanceof DriverProcessExitedError) return new DataSourceError(e.message, undefined, e.info);
   if (e instanceof ResponseError) {
-    const code = (e.data as { code?: unknown } | undefined)?.code;
-    return new DataSourceError(e.message, typeof code === 'string' ? code : undefined);
+    const data = e.data as QueryErrorData | undefined;
+    const code = typeof data?.code === 'string' ? data.code : undefined;
+    return new DataSourceError(e.message, code, undefined, transactionOf(e));
   }
   return new DataSourceError(e instanceof Error ? e.message : String(e));
 }
@@ -307,18 +340,76 @@ export class DataSourceRuntime {
    * @throws {@link InvalidQueryArgumentError} If the fetch size is invalid; the result stays open.
    * @throws {@link DataSourceError} If reading fails (with the driver's code); the result is closed.
    */
-  async fetch(resultId: string, fetchSize?: number, token?: CancellationToken): Promise<RowsChunk> {
+  async fetch(resultId: string, fetchSize?: number, token?: CancellationToken): Promise<RowsChunk & TransactionInfo> {
     return this.queryRequest(() => this.host.request(FetchRequest, { resultId, fetchSize }, token));
   }
 
   /**
-   * Closes an open result. Closing an unknown or already closed id does nothing.
+   * Closes an open result and reports the transaction state afterwards. Closing an unknown or already closed id
+   * does nothing and returns `null`.
    *
    * @throws {@link DataSourceNotConnectedError} If the data source is not connected.
    * @throws {@link DataSourceError} If the driver fails to close it.
    */
-  async closeResult(resultId: string): Promise<void> {
-    await this.queryRequest(() => this.host.request(CloseResultRequest, { resultId }));
+  async closeResult(resultId: string): Promise<(TransactionInfo & { reconnected: boolean }) | null> {
+    return this.queryRequest(() => this.host.request(CloseResultRequest, { resultId }));
+  }
+
+  /**
+   * Replaces the primary connection with a new one, for a shared session whose primary connection was lost:
+   * opens the new one, then closes the old one (best effort).
+   *
+   * @returns The new primary connection id.
+   * @throws {@link DataSourceNotConnectedError} If the data source is not connected, or stops being connected.
+   * @throws {@link DataSourceError} If the database refuses the connection; the old primary stays.
+   */
+  async replacePrimary(): Promise<string> {
+    const id = await this.openConnection();
+    const old = this._primary;
+    this._primary = id;
+    if (old !== undefined) {
+      this.connections.delete(old);
+      await this.host.request(CloseConnectionRequest, { connectionId: old }).catch(() => undefined);
+    }
+    return id;
+  }
+
+  /**
+   * Switches the commit mode of a connection. Turning auto-commit back on commits an open transaction first; if
+   * that commit fails, the mode stays manual. A result still open on the connection is closed first.
+   *
+   * @throws {@link DataSourceNotConnectedError} If the data source is not connected, or stops being connected.
+   * @throws {@link UnknownConnectionError} If the connection id is not open in this data source.
+   * @throws {@link DataSourceError} If the database rejects the switch or the commit (with the driver's code).
+   */
+  async setAutoCommit(connectionId: string, autoCommit: boolean): Promise<TransactionResult> {
+    return this.queryRequest(() => this.host.request(SetAutoCommitRequest, { connectionId, autoCommit }), connectionId);
+  }
+
+  /**
+   * Commits the open transaction of a connection; with none open, sends nothing. A result still open on the
+   * connection is closed first.
+   *
+   * @throws {@link AutoCommitModeError} In auto-commit mode.
+   * @throws {@link DataSourceNotConnectedError} If the data source is not connected, or stops being connected.
+   * @throws {@link UnknownConnectionError} If the connection id is not open in this data source.
+   * @throws {@link DataSourceError} If the database rejects the commit (with the driver's code).
+   */
+  async commit(connectionId: string): Promise<TransactionResult> {
+    return this.queryRequest(() => this.host.request(CommitRequest, { connectionId }), connectionId);
+  }
+
+  /**
+   * Rolls back the open transaction of a connection; with none open, sends nothing. A result still open on the
+   * connection is closed first.
+   *
+   * @throws {@link AutoCommitModeError} In auto-commit mode.
+   * @throws {@link DataSourceNotConnectedError} If the data source is not connected, or stops being connected.
+   * @throws {@link UnknownConnectionError} If the connection id is not open in this data source.
+   * @throws {@link DataSourceError} If the database rejects the rollback (with the driver's code).
+   */
+  async rollback(connectionId: string): Promise<TransactionResult> {
+    return this.queryRequest(() => this.host.request(RollbackRequest, { connectionId }), connectionId);
   }
 
   /**

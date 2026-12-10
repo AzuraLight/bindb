@@ -7,7 +7,7 @@
  */
 import { NotificationType, RequestType } from 'vscode-jsonrpc';
 import type { ConnectionConfig, DriverSecrets } from '../config';
-import type { ExecuteResult, RowsChunk } from '../types';
+import type { ExecuteResult, RowsChunk, TransactionInfo, TransactionResult, TransactionState } from '../types';
 
 /** Sent once by the child after it starts listening. The parent treats the start as complete only on this. */
 export const ReadyNotification = new NotificationType<{ pid: number }>('bindb/ready');
@@ -37,10 +37,21 @@ export const CloseConnectionRequest = new RequestType<{ connectionId: string }, 
 export type ExecuteResponse = ExecuteResult & { resultId?: string };
 
 /**
+ * Data of a response error raised by statement, fetch and transaction handlers.
+ *
+ * `code` is the driver's error code when it reports one. `transaction` and `transactionLost` are the transaction
+ * state after the failed call, when the call reached the driver (an execute cancelled after its statement ran
+ * carries them too); `connectionLost` is true when the error means the connection is lost (later calls on it fail
+ * too).
+ */
+export type QueryErrorData = { code?: string; transaction?: TransactionState; transactionLost?: boolean; connectionLost?: boolean };
+
+/**
  * Runs one statement on a connection and returns its first chunk.
  *
  * A result still open on the connection is closed first, and its id stops working. If the request is cancelled
- * after the statement ran, an open result is closed and the request fails with {@link CANCELLED_ERROR_CODE}.
+ * while it waits behind earlier calls on the connection, nothing is sent; if it is cancelled after the statement
+ * ran, an open result is closed. Either way the request fails with {@link CANCELLED_ERROR_CODE}.
  */
 export const ExecuteRequest = new RequestType<
   { connectionId: string; sql: string; params?: unknown[]; fetchSize?: number },
@@ -49,10 +60,35 @@ export const ExecuteRequest = new RequestType<
 >('bindb/query/execute');
 
 /** Reads the next chunk of an open result. When the result ends or fails, its id stops working. */
-export const FetchRequest = new RequestType<{ resultId: string; fetchSize?: number }, RowsChunk, void>('bindb/query/fetch');
+export const FetchRequest = new RequestType<{ resultId: string; fetchSize?: number }, RowsChunk & TransactionInfo, void>('bindb/query/fetch');
 
-/** Closes an open result. Closing an unknown or already closed id is a no-op. */
-export const CloseResultRequest = new RequestType<{ resultId: string }, null, void>('bindb/query/close');
+/**
+ * Closes an open result and reports the transaction state afterwards (on MySQL the state of a row result is known
+ * only once it is closed). Closing an unknown or already closed id is a no-op and answers `null`.
+ */
+export const CloseResultRequest = new RequestType<{ resultId: string }, (TransactionInfo & { reconnected: boolean }) | null, void>(
+  'bindb/query/close',
+);
+
+/**
+ * Switches the commit mode of a connection. Turning auto-commit back on commits an open transaction first.
+ * A result still open on the connection is closed first, and its id stops working.
+ */
+export const SetAutoCommitRequest = new RequestType<{ connectionId: string; autoCommit: boolean }, TransactionResult, void>(
+  'bindb/transaction/setAutoCommit',
+);
+
+/**
+ * Commits the open transaction of a connection; with none open, sends nothing. Fails with
+ * {@link AUTO_COMMIT_MODE_ERROR_CODE} in auto-commit mode. A result still open on the connection is closed first.
+ */
+export const CommitRequest = new RequestType<{ connectionId: string }, TransactionResult, void>('bindb/transaction/commit');
+
+/**
+ * Rolls back the open transaction of a connection; with none open, sends nothing. Fails with
+ * {@link AUTO_COMMIT_MODE_ERROR_CODE} in auto-commit mode. A result still open on the connection is closed first.
+ */
+export const RollbackRequest = new RequestType<{ connectionId: string }, TransactionResult, void>('bindb/transaction/rollback');
 
 /** Error code used in response errors raised by driver handlers. */
 export const DRIVER_ERROR_CODE = 1;
@@ -62,8 +98,10 @@ export const UNKNOWN_CONNECTION_ERROR_CODE = 2;
 export const UNKNOWN_RESULT_ERROR_CODE = 3;
 /** Error code for an invalid argument (blank SQL, a negative or non-integer fetch size). */
 export const INVALID_ARGUMENT_ERROR_CODE = 4;
-/** Error code for a request that was cancelled after its statement ran. */
+/** Error code for a request that was cancelled while waiting for its turn, or after its statement ran. */
 export const CANCELLED_ERROR_CODE = 5;
+/** Error code for a commit or rollback asked for in auto-commit mode. */
+export const AUTO_COMMIT_MODE_ERROR_CODE = 6;
 
 /** Command-line argument prefix that passes the parent pid to the child. */
 export const PARENT_PID_ARG = '--bindb-parent-pid=';

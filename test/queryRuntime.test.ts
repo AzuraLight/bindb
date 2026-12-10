@@ -53,8 +53,8 @@ describe('DataSourceRuntime statements (SQLite)', () => {
     const r = await sqlite();
     const a = await r.execute(r.primaryConnectionId!, series(4), [], 2);
     assert.ok(a.resultId);
-    assert.deepEqual(await r.fetch(a.resultId, 2), { rows: [[3n], [4n]], done: false });
-    assert.deepEqual(await r.fetch(a.resultId, 2), { rows: [], done: true });
+    assert.deepEqual(await r.fetch(a.resultId, 2), { rows: [[3n], [4n]], done: false, transaction: 'none', transactionLost: false });
+    assert.deepEqual(await r.fetch(a.resultId, 2), { rows: [], done: true, transaction: 'none', transactionLost: false });
     await assert.rejects(r.fetch(a.resultId), UnknownResultError);
   });
 
@@ -62,7 +62,7 @@ describe('DataSourceRuntime statements (SQLite)', () => {
     const r = await sqlite();
     const c = r.primaryConnectionId!;
     await r.execute(c, 'CREATE TABLE IF NOT EXISTS r_t (id INT)');
-    assert.deepEqual(await r.execute(c, 'INSERT INTO r_t VALUES (1), (2)'), { kind: 'update', affectedRows: 2, reconnected: false });
+    assert.deepEqual(await r.execute(c, 'INSERT INTO r_t VALUES (1), (2)'), { kind: 'update', affectedRows: 2, reconnected: false, transaction: 'none', transactionLost: false });
     await r.execute(c, 'DROP TABLE r_t');
   });
 
