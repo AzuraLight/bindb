@@ -1,5 +1,7 @@
 # Changelog
 
+English | [한국어](CHANGELOG.ko.md)
+
 ## Unreleased
 
 BindB is being redesigned from scratch. The 0.1.0 features below are not in the current code yet.
@@ -17,6 +19,19 @@ BindB is being redesigned from scratch. The 0.1.0 features below are not in the 
   and the next call tries again.
 - **A connection the server ends** (PostgreSQL or MySQL) no longer ends the driver process; the next call on it
   fails.
+- **Sessions**, as in DataGrip: all clients share one session on the primary connection (the default),
+  introspection gets its own session while the rest share one, or every client gets its own session and
+  connection. A session connects the data source on its first request and gets a connection again after a
+  disconnect, a reconnect or a failed driver process.
+- **Auto-commit and manual commit**, with commit and rollback. Turning auto-commit off sends `SET autocommit=0` on
+  MySQL and `BEGIN` before the next statement on PostgreSQL and SQLite; turning it back on commits an open
+  transaction first.
+- **Transaction state** with every result and error: none, open, failed (PostgreSQL, after a failed statement)
+  or unknown (MySQL, while a row result is open). A result also says when uncommitted work was lost with its
+  connection, and a statement cancelled after it ran reports the state too.
+- **Closing a session or disconnecting with an open transaction** asks for commit or rollback first, and reports
+  a commit that PostgreSQL rolled back instead. If the data source fails or is disconnected while a transaction
+  may be open, listeners hear of it at once. A closed client rejects further requests.
 
 ### Changed
 
